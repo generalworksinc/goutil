@@ -65,7 +65,10 @@ func (o WriteTxOptions) validate() error {
 // 「読んでから書く」トランザクションが書き込みロックへ昇格する瞬間に他の書き込みと衝突すると、
 // 待たずに SQLITE_BUSY("database is locked") で失敗する。そのため BEGIN IMMEDIATE で開始して最初から
 // 書き込みロックを取り、それでも BUSY になった場合は短いバックオフを挟んでトランザクション全体をやり直す。
-// SQLite 系以外(PostgreSQL / MySQL など)は db.Transaction と同じ挙動。
+// PostgreSQL では、SERIALIZABLE の分離で始める。SQLite の「書き込みは同時に 1 本」と同じく、読んでから書く処理が
+// 間に入った他の書き込みを上書きしない。ぶつかった側は直列化の失敗(40001)か deadlock(40P01)で失敗するので、
+// COMMIT の時の失敗を含めて、トランザクション全体をやり直す。
+// それ以外(MySQL など)は db.Transaction と同じ挙動。
 //
 // db が既にトランザクション中(ConnPool が TxCommitter)の場合は db.Transaction に委譲し、
 // GORM 標準どおり SAVEPOINT によるネストになる。
@@ -92,7 +95,20 @@ func WriteTransactionWithOptions(db *gorm.DB, opts WriteTxOptions, fn func(tx *g
 	if err := opts.validate(); err != nil {
 		return err
 	}
-	if !IsSQLiteDialect(db) || isInsideTransaction(db) {
+	if isInsideTransaction(db) {
+		return db.Transaction(fn)
+	}
+	if IsPostgresDialect(db) {
+		if p := writeRetryPluginOf(db); p != nil {
+			opts = opts.fillFrom(p.retry)
+		} else {
+			opts = opts.withDefaults()
+		}
+		return retryWriteWhen(statementContext(db), opts, isPostgresRetryable, func() error {
+			return db.Transaction(fn, &sql.TxOptions{Isolation: sql.LevelSerializable})
+		})
+	}
+	if !IsSQLiteDialect(db) {
 		return db.Transaction(fn)
 	}
 	begin := "BEGIN IMMEDIATE"
@@ -112,6 +128,11 @@ func WriteTransactionWithOptions(db *gorm.DB, opts WriteTxOptions, fn func(tx *g
 // IsSQLiteDialect は db の dialect が SQLite 系(gorm.io/driver/sqlite、glebarez/sqlite、libsql 経由も含む)かを返す。
 func IsSQLiteDialect(db *gorm.DB) bool {
 	return db != nil && db.Dialector != nil && db.Dialector.Name() == "sqlite"
+}
+
+// IsPostgresDialect は db の dialect が PostgreSQL(gorm.io/driver/postgres)かを返す。
+func IsPostgresDialect(db *gorm.DB) bool {
+	return db != nil && db.Dialector != nil && db.Dialector.Name() == "postgres"
 }
 
 // IsSQLiteBusyError は SQLite の SQLITE_BUSY 系エラーかどうかを判定する。
@@ -140,12 +161,18 @@ func statementContext(db *gorm.DB) context.Context {
 	return context.Background()
 }
 
-// retryWrite は、fn がやり直せるエラー(isRetryableWriteError)で失敗した場合に限り、待ち時間を少しずつ延ばしながらやり直す。
+// retryWrite は、fn が SQLite 系でやり直せるエラー(isRetryableWriteError)で失敗した場合に限り、待ち時間を少しずつ延ばしながらやり直す。
 func retryWrite(ctx context.Context, opts WriteTxOptions, fn func() error) error {
+	return retryWriteWhen(ctx, opts, isRetryableWriteError, fn)
+}
+
+// retryWriteWhen は、fn が retryable なエラーで失敗した場合に限り、待ち時間を少しずつ延ばしながらやり直す。
+// やり直すエラーの見分け方は DB ごとに違う(SQLite 系は文面、PostgreSQL は SQLSTATE)ので、呼ぶ側が渡す。
+func retryWriteWhen(ctx context.Context, opts WriteTxOptions, retryable func(error) bool, fn func() error) error {
 	var err error
 	for attempt := 1; attempt <= opts.MaxAttempts; attempt++ {
 		err = fn()
-		if err == nil || !isRetryableWriteError(err) {
+		if err == nil || !retryable(err) {
 			return err
 		}
 		if attempt == opts.MaxAttempts {

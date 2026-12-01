@@ -47,6 +47,12 @@ gw_web.NewAppWithSettings(errorHandler, &gw_web.AppSettings{JSON: gw_web.JSONV2}
 user, err := db.WithID(id).FindOne(nil)
 ```
 
+## PostgreSQL のテスト
+
+- `gorm` の書き込みのトランザクション(`WriteTransaction`)は、PostgreSQL では SERIALIZABLE で始め、直列化の失敗(40001)と deadlock(40P01)でやり直す。この契約を、実際の PostgreSQL で確かめる
+- `go test ./gorm` は `GOUTIL_TEST_POSTGRES_DSN` の PostgreSQL に、テストごとのデータベースを作る。無ければ失敗する
+- 例: `docker run -d --rm --name goutil-pg -e POSTGRES_PASSWORD=pg -p 54329:5432 --tmpfs /var/lib/postgresql/data postgres:18 -c fsync=off -c synchronous_commit=off -c full_page_writes=off` の後に `GOUTIL_TEST_POSTGRES_DSN='postgres://postgres:pg@127.0.0.1:54329/postgres?sslmode=disable' go test ./gorm`
+
 ## Mongo integration tests
 
 - `go test ./mongo -v` で Mongo 統合テストが実行されます。

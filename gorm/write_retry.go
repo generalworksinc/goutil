@@ -2,6 +2,7 @@ package gw_gorm
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"time"
@@ -36,10 +37,14 @@ const writeRetryPluginName = "gw_gorm:write_retry"
 //
 // GORM の既定のトランザクション(Create などを 1 回ずつ BEGIN〜COMMIT で包む)は、素の BEGIN で始まり、やり直しもできない。
 // そのため使わない設定にする(SkipDefaultTransaction)。複数の SQL になる書き込みは WriteTransaction で包むこと。
-// SQLite 系以外の DB では何もしない。
+// PostgreSQL では、Retry だけを WriteTransaction に効かせる。トランザクションの外の 1 文の書き込みは流し直さず、
+// SkipDefaultTransaction も呼び出し側の設定のままにする。SQLite 系と PostgreSQL 以外の DB では何もしない。
 func UseWriteRetry(db *gorm.DB, opts WriteRetryOptions) error {
 	if err := opts.Retry.validate(); err != nil {
 		return err
+	}
+	if IsPostgresDialect(db) {
+		return db.Use(&writeRetryPlugin{retry: opts.Retry.withDefaults(), settingsOnly: true})
 	}
 	if !IsSQLiteDialect(db) {
 		return nil
@@ -59,11 +64,16 @@ func UseWriteRetry(db *gorm.DB, opts WriteRetryOptions) error {
 type writeRetryPlugin struct {
 	concurrent bool
 	retry      WriteTxOptions
+	// settingsOnly は、やり直しの設定だけを持ち、1 文の書き込みの callback を替えない(PostgreSQL)
+	settingsOnly bool
 }
 
 func (p *writeRetryPlugin) Name() string { return writeRetryPluginName }
 
 func (p *writeRetryPlugin) Initialize(db *gorm.DB) error {
+	if p.settingsOnly {
+		return nil
+	}
 	callbacks := db.Callback()
 	for _, c := range []struct {
 		processor interface {
@@ -136,9 +146,23 @@ func writeRetryPluginOf(db *gorm.DB) *writeRetryPlugin {
 
 // isRetryableWriteError は、やり直せば通りうる書き込みのエラーかを返す。対象は、ロック待ち(database is locked / busy)、
 // Turso の MVCC の衝突(Write-write conflict)、libSQL のサーバーによる打ち切り(Transaction timed out。
-// 他の書き込みを長く待たせたトランザクションが打ち切られる)。
+// 他の書き込みを長く待たせたトランザクションが打ち切られる)。SQLite 系の判定で、PostgreSQL には使わない(isPostgresRetryable)。
 func isRetryableWriteError(err error) bool {
 	return IsSQLiteBusyError(err) || isWriteConflict(err) || containsFold(err, "transaction timed out")
+}
+
+// isPostgresRetryable は、PostgreSQL がやり直しを求めるエラー(SQLSTATE 40001・40P01)かを返す。
+// driver(pgx の PgError など)の SQLState() で見分け、driver に依存しない。
+func isPostgresRetryable(err error) bool {
+	var coded interface{ SQLState() string }
+	if !errors.As(err, &coded) {
+		return false
+	}
+	switch coded.SQLState() {
+	case "40001", "40P01":
+		return true
+	}
+	return false
 }
 
 func isWriteConflict(err error) bool { return containsFold(err, "write-write conflict") }
