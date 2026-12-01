@@ -149,7 +149,7 @@ _ = gw_gorm.UseWriteRetry(db, gw_gorm.WriteRetryOptions{Concurrent: true})
 - 次のトランザクションは `WriteTransactionWithOptions(db, gw_gorm.WriteTxOptions{Immediate: true}, fn)` で `BEGIN IMMEDIATE` にする
   - DDL(CREATE TABLE、ALTER TABLE など)を流すとき。`BEGIN CONCURRENT` の中では使えない(migration など)
   - 同じ行に書き込みが集中する処理(連番の採番など)。衝突してやり直しを繰り返すより、順番に待つほうが速い
-- `Retry` の設定は `WriteTransaction` と 1 文の書き込みの両方に効く。PostgreSQL では `WriteTransaction` だけに効く(トランザクションの外の 1 文は SERIALIZABLE にならず、直列化の失敗が起きないので流し直さない)。`Concurrent` は PostgreSQL では無視される
+- `Retry` の設定は `WriteTransaction` と 1 文の書き込みの両方に効く。PostgreSQL では `WriteTransaction` だけに効く(トランザクションの外の 1 文の書き込みには、自動のやり直しを付けない)。PostgreSQL では `Concurrent` は無視し、`SkipDefaultTransaction` も変えない
 - **fn の約束**: DB の外への副作用を入れない。書き込む値(モデル)は fn の中で作る(DB が取り消しても Go の値は戻らないため)。
   fn の外の変数には、成功した後に結果を入れる
-- GORM の既定のトランザクションは使わない設定にする(`SkipDefaultTransaction`)。複数の SQL になる書き込みは `WriteTransaction` で包む
+- SQLite 系では、GORM の既定のトランザクションは使わない設定にする(`SkipDefaultTransaction`)。複数の SQL になる書き込みは `WriteTransaction` で包む
