@@ -97,7 +97,7 @@ if user == nil {
 
 使い分け: **不在があり得る検索は `FindOne`、存在しなければバグという検索は `First`**。
 
-## WriteTransaction — SQLite 系での書き込みトランザクション
+## WriteTransaction — 書き込みトランザクション(SQLite 系と PostgreSQL)
 
 ```go
 err := gw_gorm.WriteTransaction(db.WithContext(ctx), func(tx *gorm.DB) error {
@@ -113,12 +113,18 @@ SQLite 系(ローカル SQLite / Turso libsql。dialect 名が `sqlite`)では�
 - SQLite 系では `BEGIN IMMEDIATE` で開始し、最初から書き込みロックを取る
 - それでも `database is locked` になった場合は、バックオフ(既定 25ms → 最大 500ms、ジッタ付き)を挟んで
   **トランザクション全体を** 最大 6 回やり直す(`WriteTransactionWithOptions` で変更可)
-- SQLite 系以外(PostgreSQL / MySQL)と、既にトランザクション中の `db` を渡した場合は `db.Transaction` と同じ
+- PostgreSQL(dialect 名が `postgres`)では SERIALIZABLE で開始する。SQLite の「書き込みは同時に 1 本」と同じく、
+  読んでから書く処理が、間に入った他の書き込みを上書きしない。直列化の失敗(SQLSTATE `40001`)と deadlock(`40P01`)は、
+  COMMIT の時を含めて、同じバックオフでトランザクション全体をやり直す。やり直すかはエラーの `SQLState()` だけで見分ける
+  (callback の中で `%v` などでエラーを包むと見分けられなくなるので、`%w` か `errors.Join` で包む)
+- PostgreSQL では、トランザクションの中で 1 文が失敗すると、以後の SQL は全て失敗する(`25P02`)。SQLite のように
+  エラーを捨てて続けることはできない(在るか分からない行は `FindOne`、重なりうる挿入は `ON CONFLICT` を使う)
+- それ以外(MySQL など)と、既にトランザクション中の `db` を渡した場合は `db.Transaction` と同じ
   (後者は SAVEPOINT によるネスト)
 - callback 内の `tx.Transaction(...)` / `tx.Create` / `tx.Save` などは GORM 標準どおり動く
 
 callback はやり直されることがあるため、**DB 外への副作用(通知送信・ファイル書き込みなど)を入れない**こと。
-`IsSQLiteBusyError(err)` / `IsSQLiteDialect(db)` は単体でも使える。
+`IsSQLiteBusyError(err)` / `IsSQLiteDialect(db)` / `IsPostgresDialect(db)` は単体でも使える。
 
 ## UseWriteRetry — 衝突のやり直しと Turso の並行書き込み
 
@@ -143,7 +149,7 @@ _ = gw_gorm.UseWriteRetry(db, gw_gorm.WriteRetryOptions{Concurrent: true})
 - 次のトランザクションは `WriteTransactionWithOptions(db, gw_gorm.WriteTxOptions{Immediate: true}, fn)` で `BEGIN IMMEDIATE` にする
   - DDL(CREATE TABLE、ALTER TABLE など)を流すとき。`BEGIN CONCURRENT` の中では使えない(migration など)
   - 同じ行に書き込みが集中する処理(連番の採番など)。衝突してやり直しを繰り返すより、順番に待つほうが速い
-- `Retry` の設定は `WriteTransaction` と 1 文の書き込みの両方に効く
+- `Retry` の設定は `WriteTransaction` と 1 文の書き込みの両方に効く。PostgreSQL では `WriteTransaction` だけに効く(トランザクションの外の 1 文は SERIALIZABLE にならず、直列化の失敗が起きないので流し直さない)。`Concurrent` は PostgreSQL では無視される
 - **fn の約束**: DB の外への副作用を入れない。書き込む値(モデル)は fn の中で作る(DB が取り消しても Go の値は戻らないため)。
   fn の外の変数には、成功した後に結果を入れる
 - GORM の既定のトランザクションは使わない設定にする(`SkipDefaultTransaction`)。複数の SQL になる書き込みは `WriteTransaction` で包む

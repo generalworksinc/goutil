@@ -37,10 +37,15 @@ const writeRetryPluginName = "gw_gorm:write_retry"
 //
 // GORM の既定のトランザクション(Create などを 1 回ずつ BEGIN〜COMMIT で包む)は、素の BEGIN で始まり、やり直しもできない。
 // そのため使わない設定にする(SkipDefaultTransaction)。複数の SQL になる書き込みは WriteTransaction で包むこと。
-// SQLite 系以外の DB では何もしない。
+// PostgreSQL では、Retry だけを WriteTransaction に効かせる(1 文の書き込みは流し直さない。トランザクションの外の 1 文は
+// SERIALIZABLE にならず、直列化の失敗が起きない)。SQLite 系と PostgreSQL 以外の DB では何もしない。
 func UseWriteRetry(db *gorm.DB, opts WriteRetryOptions) error {
 	if err := opts.Retry.validate(); err != nil {
 		return err
+	}
+	if IsPostgresDialect(db) {
+		db.Config.SkipDefaultTransaction = true
+		return db.Use(&writeRetryPlugin{retry: opts.Retry.withDefaults(), settingsOnly: true})
 	}
 	if !IsSQLiteDialect(db) {
 		return nil
@@ -60,11 +65,16 @@ func UseWriteRetry(db *gorm.DB, opts WriteRetryOptions) error {
 type writeRetryPlugin struct {
 	concurrent bool
 	retry      WriteTxOptions
+	// settingsOnly は、やり直しの設定だけを持ち、1 文の書き込みの callback を替えない(PostgreSQL)
+	settingsOnly bool
 }
 
 func (p *writeRetryPlugin) Name() string { return writeRetryPluginName }
 
 func (p *writeRetryPlugin) Initialize(db *gorm.DB) error {
+	if p.settingsOnly {
+		return nil
+	}
 	callbacks := db.Callback()
 	for _, c := range []struct {
 		processor interface {

@@ -350,3 +350,59 @@ func TestPostgresReadOnlySessionFailsOnce(t *testing.T) {
 		t.Fatalf("want 25006 once, err=%v calls=%d", err, calls)
 	}
 }
+
+// UseWriteRetry のやり直しの設定は、PostgreSQL の WriteTransaction にも効く(1 回だけにすると、COMMIT の失敗を返す)
+func TestPostgresUseWriteRetrySettingsApply(t *testing.T) {
+	db := openPostgresDB(t, 4)
+	if err := UseWriteRetry(db, WriteRetryOptions{Retry: WriteTxOptions{MaxAttempts: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AutoMigrate(&pgCounter{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create([]pgCounter{{ID: 1}, {ID: 2}}).Error; err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan struct{}, 2)
+	release := make(chan struct{})
+	go func() {
+		<-ready
+		<-ready
+		close(release)
+	}()
+	run := func(id uint) error {
+		return WriteTransaction(db, func(tx *gorm.DB) error {
+			var sum int
+			if err := tx.Model(&pgCounter{}).Select("COALESCE(SUM(n), 0)").Scan(&sum).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&pgCounter{}).Where("id = ?", id).Update("n", sum+1).Error; err != nil {
+				return err
+			}
+			ready <- struct{}{}
+			select {
+			case <-release:
+				return nil
+			case <-time.After(5 * time.Second):
+				return errors.New("the other transaction never reached its commit")
+			}
+		})
+	}
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	wg.Add(2)
+	go func() { defer wg.Done(); errs[0] = run(1) }()
+	go func() { defer wg.Done(); errs[1] = run(2) }()
+	wg.Wait()
+	failed := 0
+	for _, err := range errs {
+		if isPostgresRetryable(err) {
+			failed++
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if failed != 1 {
+		t.Fatalf("with MaxAttempts 1, one COMMIT fails without a retry: %v", errs)
+	}
+}
