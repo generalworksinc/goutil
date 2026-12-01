@@ -137,9 +137,9 @@ func writeRetryPluginOf(db *gorm.DB) *writeRetryPlugin {
 
 // isRetryableWriteError は、やり直せば通りうる書き込みのエラーかを返す。対象は、ロック待ち(database is locked / busy)、
 // Turso の MVCC の衝突(Write-write conflict)、libSQL のサーバーによる打ち切り(Transaction timed out。
-// 他の書き込みを長く待たせたトランザクションが打ち切られる)、PostgreSQL の直列化の失敗(40001)と deadlock(40P01)。
+// 他の書き込みを長く待たせたトランザクションが打ち切られる)。SQLite 系の判定で、PostgreSQL には使わない(isPostgresRetryable)。
 func isRetryableWriteError(err error) bool {
-	return IsSQLiteBusyError(err) || isWriteConflict(err) || containsFold(err, "transaction timed out") || isPostgresRetryable(err)
+	return IsSQLiteBusyError(err) || isWriteConflict(err) || containsFold(err, "transaction timed out")
 }
 
 // isPostgresRetryable は、PostgreSQL がやり直しを求めるエラー(SQLSTATE 40001・40P01)かを返す。

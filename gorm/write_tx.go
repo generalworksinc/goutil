@@ -104,7 +104,7 @@ func WriteTransactionWithOptions(db *gorm.DB, opts WriteTxOptions, fn func(tx *g
 		} else {
 			opts = opts.withDefaults()
 		}
-		return retryWrite(statementContext(db), opts, func() error {
+		return retryWriteWhen(statementContext(db), opts, isPostgresRetryable, func() error {
 			return db.Transaction(fn, &sql.TxOptions{Isolation: sql.LevelSerializable})
 		})
 	}
@@ -161,12 +161,18 @@ func statementContext(db *gorm.DB) context.Context {
 	return context.Background()
 }
 
-// retryWrite は、fn がやり直せるエラー(isRetryableWriteError)で失敗した場合に限り、待ち時間を少しずつ延ばしながらやり直す。
+// retryWrite は、fn が SQLite 系でやり直せるエラー(isRetryableWriteError)で失敗した場合に限り、待ち時間を少しずつ延ばしながらやり直す。
 func retryWrite(ctx context.Context, opts WriteTxOptions, fn func() error) error {
+	return retryWriteWhen(ctx, opts, isRetryableWriteError, fn)
+}
+
+// retryWriteWhen は、fn が retryable なエラーで失敗した場合に限り、待ち時間を少しずつ延ばしながらやり直す。
+// やり直すエラーの見分け方は DB ごとに違う(SQLite 系は文面、PostgreSQL は SQLSTATE)ので、呼ぶ側が渡す。
+func retryWriteWhen(ctx context.Context, opts WriteTxOptions, retryable func(error) bool, fn func() error) error {
 	var err error
 	for attempt := 1; attempt <= opts.MaxAttempts; attempt++ {
 		err = fn()
-		if err == nil || !isRetryableWriteError(err) {
+		if err == nil || !retryable(err) {
 			return err
 		}
 		if attempt == opts.MaxAttempts {

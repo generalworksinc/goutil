@@ -136,10 +136,18 @@ func TestPostgresRetriesAConflictBetweenTwoTransactions(t *testing.T) {
 			if err := tx.Model(&pgCounter{}).Where("id = ?", first).UpdateColumn("n", gorm.Expr("n + 1")).Error; err != nil {
 				return err
 			}
+			var waitErr error
 			once.Do(func() {
 				firstLocked <- struct{}{}
-				<-bothLocked
+				select {
+				case <-bothLocked:
+				case <-time.After(5 * time.Second):
+					waitErr = errors.New("the other transaction never took its first lock")
+				}
 			})
+			if waitErr != nil {
+				return waitErr
+			}
 			return tx.Model(&pgCounter{}).Where("id = ?", second).UpdateColumn("n", gorm.Expr("n + 1")).Error
 		})
 		if err == nil && attempts < 1 {
@@ -197,7 +205,7 @@ func TestPostgresDoesNotRetryOtherErrors(t *testing.T) {
 	}
 }
 
-// 中で Transaction を重ねると SAVEPOINT になり、内側の取り消しは外側を消さない
+// 中で WriteTransaction を重ねると SAVEPOINT になり、内側の取り消しは外側を消さない
 func TestPostgresNestedTransactionIsASavepoint(t *testing.T) {
 	db := openPostgresDB(t, 2)
 	if err := db.AutoMigrate(&pgUnique{}); err != nil {
@@ -208,7 +216,7 @@ func TestPostgresNestedTransactionIsASavepoint(t *testing.T) {
 		if err := tx.Create(&pgUnique{Code: "outer"}).Error; err != nil {
 			return err
 		}
-		if err := tx.Transaction(func(tx2 *gorm.DB) error {
+		if err := WriteTransaction(tx, func(tx2 *gorm.DB) error {
 			if err := tx2.Create(&pgUnique{Code: "inner"}).Error; err != nil {
 				return err
 			}
@@ -228,18 +236,117 @@ func TestPostgresNestedTransactionIsASavepoint(t *testing.T) {
 	}
 }
 
-type sqlStateError string
+type sqlStateError struct{ code, msg string }
 
-func (e sqlStateError) Error() string    { return "pg error " + string(e) }
-func (e sqlStateError) SQLState() string { return string(e) }
+func (e sqlStateError) Error() string    { return e.msg }
+func (e sqlStateError) SQLState() string { return e.code }
 
-func TestPostgresRetryableErrors(t *testing.T) {
+// PostgreSQL では SQLSTATE だけで見分ける。文面が SQLite のロック待ちに似ていても、40001・40P01 でなければやり直さない
+func TestPostgresRetriesOnlyBySQLState(t *testing.T) {
 	for code, want := range map[string]bool{"40001": true, "40P01": true, "23505": false, "42P01": false} {
-		if got := isRetryableWriteError(sqlStateError(code)); got != want {
+		if got := isPostgresRetryable(sqlStateError{code: code, msg: "x"}); got != want {
 			t.Errorf("%s: retryable = %v, want %v", code, got, want)
 		}
 	}
-	if !isRetryableWriteError(errors.Join(context.Canceled, sqlStateError("40001"))) {
+	if !isPostgresRetryable(errors.Join(context.Canceled, sqlStateError{code: "40001"})) {
 		t.Error("a wrapped serialization failure is retryable")
+	}
+	opts := WriteTxOptions{MaxAttempts: 4, BaseBackoff: time.Millisecond, MaxBackoff: time.Millisecond}
+	calls := 0
+	lookalike := sqlStateError{code: "23505", msg: "duplicate key: database is locked, transaction timed out"}
+	if err := retryWriteWhen(context.Background(), opts, isPostgresRetryable, func() error {
+		calls++
+		return lookalike
+	}); err == nil || calls != 1 {
+		t.Fatalf("an error that only reads like a SQLite lock is returned once, calls=%d", calls)
+	}
+}
+
+// 両方の fn が nil を返し、COMMIT だけが直列化の失敗(40001)になっても、やり直して両方の書き込みが残る。
+// 2 つの transaction が互いの読んだ行を書く(write skew)と、SERIALIZABLE は後から COMMIT した方を失敗させる
+func TestPostgresRetriesASerializationFailureAtCommit(t *testing.T) {
+	db := openPostgresDB(t, 4)
+	if err := db.AutoMigrate(&pgCounter{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create([]pgCounter{{ID: 1}, {ID: 2}}).Error; err != nil {
+		t.Fatal(err)
+	}
+	opts := WriteTxOptions{MaxAttempts: 10, BaseBackoff: time.Millisecond, MaxBackoff: 10 * time.Millisecond}
+	var mu sync.Mutex
+	nilReturns := 0
+	ready := make(chan struct{}, 2)
+	release := make(chan struct{})
+	go func() {
+		<-ready
+		<-ready
+		close(release)
+	}()
+	run := func(id uint, once *sync.Once) error {
+		return WriteTransactionWithOptions(db, opts, func(tx *gorm.DB) error {
+			var sum int
+			if err := tx.Model(&pgCounter{}).Select("COALESCE(SUM(n), 0)").Scan(&sum).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&pgCounter{}).Where("id = ?", id).Update("n", sum+1).Error; err != nil {
+				return err
+			}
+			var waitErr error
+			once.Do(func() {
+				ready <- struct{}{}
+				select {
+				case <-release:
+				case <-time.After(5 * time.Second):
+					waitErr = errors.New("the other transaction never reached its commit")
+				}
+			})
+			if waitErr != nil {
+				return waitErr
+			}
+			mu.Lock()
+			nilReturns++
+			mu.Unlock()
+			return nil
+		})
+	}
+	var once1, once2 sync.Once
+	var wg sync.WaitGroup
+	var errA, errB error
+	wg.Add(2)
+	go func() { defer wg.Done(); errA = run(1, &once1) }()
+	go func() { defer wg.Done(); errB = run(2, &once2) }()
+	wg.Wait()
+	if errA != nil || errB != nil {
+		t.Fatalf("both finish: %v / %v", errA, errB)
+	}
+	if nilReturns != 3 {
+		t.Fatalf("fn returned nil %d times, want 3 (one COMMIT failed and was retried)", nilReturns)
+	}
+	var rows []pgCounter
+	if err := db.Order("id").Find(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	if rows[0].N+rows[1].N != 3 {
+		t.Fatalf("rows = %+v, want the retried write to see the first one (1 and 2)", rows)
+	}
+}
+
+// 読み取り専用のセッションでの書き込み(25006)は、やり直さずに 1 回で返す
+func TestPostgresReadOnlySessionFailsOnce(t *testing.T) {
+	db := openPostgresDB(t, 1)
+	if err := db.AutoMigrate(&pgUnique{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY").Error; err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	err := WriteTransaction(db, func(tx *gorm.DB) error {
+		calls++
+		return tx.Create(&pgUnique{Code: "x"}).Error
+	})
+	var coded interface{ SQLState() string }
+	if !errors.As(err, &coded) || coded.SQLState() != "25006" || calls != 1 {
+		t.Fatalf("want 25006 once, err=%v calls=%d", err, calls)
 	}
 }
