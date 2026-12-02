@@ -71,9 +71,18 @@ func TestClientIPHeaderIgnoredFromNonLoopbackPeer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ := io.ReadAll(res.Body)
-	if string(body) == "203.0.113.7" {
-		t.Fatalf("IP() trusted the header from a non-loopback peer")
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StatusCode != http.StatusOK || string(body) != "0.0.0.0" {
+		t.Fatalf("status %d, IP() = %q, want the non-loopback peer 0.0.0.0", res.StatusCode, body)
+	}
+}
+
+func TestClientIPHeaderAcceptsIPv6FromLoopbackProxy(t *testing.T) {
+	if got := ipFromLoopback(t, newClientIPApp(t, "X-Real-IP"), "2001:db8::7"); got != "2001:db8::7" {
+		t.Fatalf("IP() = %q, want the IPv6 header value from the loopback proxy", got)
 	}
 }
 
