@@ -135,6 +135,17 @@ type AppSettings struct {
 	// JSONV2 は encoding/json/v2 を json.DefaultOptionsV2() で使う(map のキーの順は固定しない)。
 	// 対象は BindJSON・content type が JSON の BodyParser・ctx.JSON・DecodeJSON・DecodeJSONStrict など。
 	JSON JSONMode
+	// ClientIPHeader は、同じ機械の reverse proxy(nginx など)が利用者の IP を入れる header(例: "X-Real-IP")。
+	// 空なら ctx.IP() は接続元の IP を返す(既定)。指定すると、接続元が loopback の時だけ、この header の IP を返す
+	// (外から直接来た要求の header は信じない。IP でない値・空のときは接続元の IP)。
+	// proxy は次を守ること。
+	//   - この header を、利用者の値のまま渡さず、1 つの IP で上書きする(カンマ区切りや複数行だと、Fiber は右から
+	//     たどって最初の信頼しない IP を選ぶので、利用者が付けた値を拾いうる)
+	//   - 接続元が loopback の時は、Fiber が scheme と host の転送の header も信じる。Scheme() は X-Forwarded-Proto
+	//     (無効・無い時は X-Forwarded-Protocol・X-Forwarded-Ssl・X-Url-Scheme)、Host()・Hostname() は
+	//     X-Forwarded-Host、BaseURL() はその 2 つを使う。proxy は X-Forwarded-Proto と X-Forwarded-Host を、
+	//     毎回自分の正しい値で上書きする
+	ClientIPHeader string
 }
 
 // SkipCompressForStreaming は WebSocket アップグレードと SSE(Accept: text/event-stream)を
@@ -179,6 +190,12 @@ func newAppInternal(errorHandler func(*WebCtx, error) error, settings *AppSettin
 		ErrorHandler: func(ctx fiber.Ctx, err error) error {
 			return errorHandler(&WebCtx{Ctx: ctx}, err)
 		},
+	}
+	if settings != nil && settings.ClientIPHeader != "" {
+		fiberCfg.ProxyHeader = settings.ClientIPHeader
+		fiberCfg.TrustProxy = true
+		fiberCfg.TrustProxyConfig = fiber.TrustProxyConfig{Loopback: true}
+		fiberCfg.EnableIPValidation = true
 	}
 	jsonMode := resolveJSONMode(settings)
 	if jsonMode == JSONV2 {
